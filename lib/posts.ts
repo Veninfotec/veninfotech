@@ -352,6 +352,76 @@ export const getPostBySlug = cache(async (slug: string): Promise<Post | null> =>
   }
 });
 
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, '\\$&');
+}
+
+/**
+ * Search published articles across Neon PostgreSQL (and local markdown fallback)
+ * matching title, excerpt, content, or category case-insensitively, ordered newest first.
+ */
+export const searchPublishedPosts = cache(async (rawQuery: string): Promise<Post[]> => {
+  const query = rawQuery.trim();
+  if (!query) return [];
+
+  const lowerQuery = query.toLowerCase();
+  const likePattern = `%${escapeLikePattern(query)}%`;
+  let dbPosts: Post[] = [];
+
+  try {
+    const rows = await sql`
+      SELECT
+        p.id,
+        p.slug,
+        p.title,
+        p.excerpt,
+        p.category,
+        p.image,
+        p.status,
+        p.author,
+        COALESCE(p.is_breaking, false) AS is_breaking,
+        COALESCE(p.post_type, 'blog') AS post_type,
+        p.created_at,
+        COALESCE(v.view_count, p.views, 0) AS views
+      FROM posts p
+      LEFT JOIN post_views v ON p.slug = v.slug
+      WHERE p.status = 'published'
+        AND (
+          p.title ILIKE ${likePattern} ESCAPE '\'
+          OR COALESCE(p.excerpt, '') ILIKE ${likePattern} ESCAPE '\'
+          OR COALESCE(p.content, '') ILIKE ${likePattern} ESCAPE '\'
+          OR COALESCE(p.category, '') ILIKE ${likePattern} ESCAPE '\'
+        )
+      ORDER BY p.created_at DESC
+      LIMIT 60
+    `;
+
+    if (rows && rows.length > 0) {
+      dbPosts = (rows as unknown as DbPostRow[]).map(mapDbRowToPost);
+    }
+  } catch (err) {
+    console.warn('Neon DB searchPublishedPosts query failed, checking local markdown files:', err);
+  }
+
+  const existingSlugs = new Set(dbPosts.map((p) => p.slug));
+  const localPosts = await readLocalMarkdownPosts(existingSlugs);
+  const matchingLocal = localPosts.filter((p) => {
+    if (p.status !== 'published') return false;
+    return (
+      p.title.toLowerCase().includes(lowerQuery) ||
+      p.excerpt.toLowerCase().includes(lowerQuery) ||
+      (p.content || '').toLowerCase().includes(lowerQuery) ||
+      p.category.toLowerCase().includes(lowerQuery)
+    );
+  });
+
+  if (matchingLocal.length === 0) {
+    return dbPosts;
+  }
+
+  return [...dbPosts, ...matchingLocal].toSorted((a, b) => b.timestamp - a.timestamp);
+});
+
 /**
  * Fetch up to `limit` published related posts for a given article, excluding the current article.
  * Priority:

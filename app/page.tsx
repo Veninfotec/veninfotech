@@ -25,6 +25,9 @@ export default async function HomePage(props: HomePageProps) {
   if (searchParams?.category) {
     redirect(`/category/${encodeURIComponent(searchParams.category.toLowerCase())}`);
   }
+  if (searchParams?.search?.trim()) {
+    redirect(`/search?q=${encodeURIComponent(searchParams.search.trim())}`);
+  }
 
   // Fetch dedicated News articles for the Breaking & Recent News section
   const [{ breaking: newsBreaking, recent: newsRecent }, allPublishedPosts] = await Promise.all([

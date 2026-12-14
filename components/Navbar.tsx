@@ -1,8 +1,9 @@
 'use client';
 
-import { useState, useRef, useEffect } from 'react';
+import { useState, useRef, useEffect, Suspense } from 'react';
 import Link from 'next/link';
-import { usePathname, useRouter } from 'next/navigation';
+import { usePathname } from 'next/navigation';
+import SearchBar from '@/components/SearchBar';
 
 interface NavItem {
   label: string;
@@ -26,7 +27,6 @@ const SECONDARY_ITEMS: NavItem[] = [
 ];
 
 export default function Navbar() {
-  const router = useRouter();
   const pathname = usePathname();
   const [activeCategory, setActiveCategory] = useState<string | null>(null);
 
@@ -34,14 +34,10 @@ export default function Navbar() {
   const [isCategoriesOpen, setIsCategoriesOpen] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
   const [isMobileCategoriesOpen, setIsMobileCategoriesOpen] = useState(false);
-  const [isSearchOpen, setIsSearchOpen] = useState(false);
-  const [searchQuery, setSearchQuery] = useState('');
   const [isLangOpen, setIsLangOpen] = useState(false);
   const [currentLang, setCurrentLang] = useState('EN');
 
   const categoriesDropdownRef = useRef<HTMLLIElement>(null);
-  const searchContainerRef = useRef<HTMLDivElement>(null);
-  const searchInputRef = useRef<HTMLInputElement>(null);
   const langDropdownRef = useRef<HTMLDivElement>(null);
 
   // Sync active category with URL pathname and search params on mount & navigation
@@ -60,13 +56,6 @@ export default function Navbar() {
     }
   }, [pathname]);
 
-  // Focus search input when opened
-  useEffect(() => {
-    if (isSearchOpen && searchInputRef.current) {
-      searchInputRef.current.focus();
-    }
-  }, [isSearchOpen]);
-
   // Click outside listener to close dropdowns
   useEffect(() => {
     function handleClickOutside(event: MouseEvent) {
@@ -76,12 +65,6 @@ export default function Navbar() {
         !categoriesDropdownRef.current.contains(target)
       ) {
         setIsCategoriesOpen(false);
-      }
-      if (
-        searchContainerRef.current &&
-        !searchContainerRef.current.contains(target)
-      ) {
-        setIsSearchOpen(false);
       }
       if (
         langDropdownRef.current &&
@@ -94,7 +77,6 @@ export default function Navbar() {
     function handleKeyDown(event: KeyboardEvent) {
       if (event.key === 'Escape') {
         setIsCategoriesOpen(false);
-        setIsSearchOpen(false);
         setIsLangOpen(false);
         setIsMobileMenuOpen(false);
       }
@@ -107,14 +89,6 @@ export default function Navbar() {
       document.removeEventListener('keydown', handleKeyDown);
     };
   }, []);
-
-  const handleSearchSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (searchQuery.trim()) {
-      setIsSearchOpen(false);
-      router.push(`/?search=${encodeURIComponent(searchQuery.trim())}`);
-    }
-  };
 
   const isHomeActive = pathname === '/' && !activeCategory;
   const isNewsActive = pathname === '/news' || pathname.startsWith('/news/');
@@ -296,56 +270,9 @@ export default function Navbar() {
         <div className="flex items-center gap-3">
 
           {/* Search Icon & Expandable Search Input */}
-          <div className="relative flex items-center" ref={searchContainerRef}>
-            {isSearchOpen ? (
-              <form
-                onSubmit={handleSearchSubmit}
-                className="relative flex items-center"
-              >
-                <input
-                  ref={searchInputRef}
-                  type="search"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="Search..."
-                  className="w-36 sm:w-52 rounded-full border border-neutral-700 bg-neutral-900 py-1 pl-8 pr-7 text-xs text-white placeholder-neutral-500 focus:border-brand focus:outline-none focus:ring-1 focus:ring-brand"
-                />
-                <button
-                  type="submit"
-                  aria-label="Submit search"
-                  className="absolute left-2.5 text-neutral-400 hover:text-white"
-                >
-                  <svg
-                    viewBox="0 0 24 24"
-                    className="size-3.5"
-                    fill="none"
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    aria-hidden="true"
-                  >
-                    <circle cx="11" cy="11" r="7" />
-                    <path d="m21 21-4.3-4.3" />
-                  </svg>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setIsSearchOpen(false);
-                    setSearchQuery('');
-                  }}
-                  aria-label="Close search"
-                  className="absolute right-2 text-neutral-400 hover:text-white text-xs"
-                >
-                  ✕
-                </button>
-              </form>
-            ) : (
-              <button
-                type="button"
-                onClick={() => setIsSearchOpen(true)}
-                aria-label="Search"
-                className="p-1.5 text-neutral-300 hover:text-white transition-colors"
-              >
+          <Suspense
+            fallback={
+              <span className="p-1.5 text-neutral-300" aria-hidden="true">
                 <svg
                   viewBox="0 0 24 24"
                   className="size-4.5"
@@ -354,14 +281,15 @@ export default function Navbar() {
                   strokeWidth="2"
                   strokeLinecap="round"
                   strokeLinejoin="round"
-                  aria-hidden="true"
                 >
                   <circle cx="11" cy="11" r="7" />
                   <path d="m20 20-3.5-3.5" />
                 </svg>
-              </button>
-            )}
-          </div>
+              </span>
+            }
+          >
+            <SearchBar variant="navbar" />
+          </Suspense>
 
           {/* Language Selector (EN ▾) */}
           <div className="relative hidden sm:block" ref={langDropdownRef}>
