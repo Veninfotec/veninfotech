@@ -2,8 +2,15 @@ import { sql } from '@/lib/db';
 import { Post } from '@/lib/posts';
 import { isR2Configured, uploadImageFromUrl } from '@/lib/r2';
 import { generateNewsImage } from '@/lib/aiImage';
+import {
+  FeedSource,
+  SUPPORTED_FEEDS,
+  DEFAULT_FEEDS,
+  findFeedByUrl,
+} from '@/lib/rssFeeds';
 
-export { generateNewsImage };
+export { generateNewsImage, SUPPORTED_FEEDS, DEFAULT_FEEDS, findFeedByUrl };
+export type { FeedSource };
 
 export interface RssFeedItem {
   title: string;
@@ -26,42 +33,6 @@ export interface GeneratedArticle {
   source: string;
   sourceUrl: string;
 }
-
-export interface FeedSource {
-  name: string;
-  category: string;
-  url: string;
-}
-
-export const SUPPORTED_FEEDS: FeedSource[] = [
-  // World & Global News
-  { name: 'BBC News (World)', category: 'WORLD', url: 'https://feeds.bbci.co.uk/news/world/rss.xml' },
-  { name: 'BBC News (Top Stories)', category: 'NEWS', url: 'https://feeds.bbci.co.uk/news/rss.xml' },
-  { name: 'Google News (World News)', category: 'WORLD', url: 'https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en' },
-  { name: 'Google News (Top Stories)', category: 'NEWS', url: 'https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en' },
-  { name: 'NPR News (Top Stories)', category: 'NEWS', url: 'https://feeds.npr.org/1001/rss.xml' },
-  { name: 'The Guardian (World)', category: 'WORLD', url: 'https://www.theguardian.com/world/rss' },
-  { name: 'Al Jazeera (Global)', category: 'WORLD', url: 'https://www.aljazeera.com/xml/rss/all.xml' },
-
-  // Business & Economy
-  { name: 'CNBC (International Business)', category: 'ECONOMY', url: 'https://www.cnbc.com/id/100727362/device/rss/rss.html' },
-  { name: 'Google News (Business)', category: 'ECONOMY', url: 'https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en' },
-
-  // Science & Environment
-  { name: 'Science Daily (Latest Science)', category: 'SCIENCE', url: 'https://www.sciencedaily.com/rss/top/science.xml' },
-  { name: 'Google News (Science)', category: 'SCIENCE', url: 'https://news.google.com/rss/headlines/section/topic/SCIENCE?hl=en-US&gl=US&ceid=US:en' },
-
-  // Technology
-  { name: 'TechCrunch (Tech & Startups)', category: 'TECHNOLOGY', url: 'https://techcrunch.com/feed/' },
-  { name: 'Ars Technica (Tech & Policy)', category: 'TECHNOLOGY', url: 'https://feeds.arstechnica.com/arstechnica/index' },
-];
-
-export const DEFAULT_FEEDS = [
-  SUPPORTED_FEEDS[0], // BBC World
-  SUPPORTED_FEEDS[1], // BBC Top Stories
-  SUPPORTED_FEEDS[4], // NPR Top Stories
-  SUPPORTED_FEEDS[5], // The Guardian World
-];
 
 /**
  * Decodes HTML entities (named, decimal, and hex) found in RSS XML and article HTML
@@ -102,17 +73,19 @@ function decodeHtmlEntities(str: string): string {
 }
 
 /**
- * Strips HTML tags and excessive whitespace into a single clean string
+ * Strips HTML tags (including entity-encoded HTML) and excessive whitespace into a single clean string
  */
 function stripHtml(html: string): string {
   if (!html) return '';
-  return decodeHtmlEntities(
-    html
+  const removeTags = (input: string) =>
+    input
       .replace(/<(script|style|noscript|svg|figure|figcaption|aside|nav|footer)[\s\S]*?<\/\1>/gi, ' ')
-      .replace(/<[^>]*>/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim()
-  );
+      .replace(/<[^>]*>/g, ' ');
+
+  const firstPass = decodeHtmlEntities(removeTags(html));
+  return decodeHtmlEntities(removeTags(firstPass))
+    .replace(/\s+/g, ' ')
+    .trim();
 }
 
 /**
@@ -228,7 +201,7 @@ export async function fetchSourceArticleDetails(url: string): Promise<{
     const seen = new Set<string>();
 
     const addParagraph = (p: string) => {
-      const cleaned = p.replace(/\s+/g, ' ').trim();
+      const cleaned = stripHtml(p);
       const key = cleaned.toLowerCase().slice(0, 80);
       if (cleaned && !isBoilerplateParagraph(cleaned) && !seen.has(key)) {
         seen.add(key);
@@ -255,10 +228,13 @@ export async function fetchSourceArticleDetails(url: string): Promise<{
         for (const node of candidates) {
           if (node && typeof node.articleBody === 'string' && node.articleBody.length > 150) {
             const rawBody = decodeHtmlEntities(node.articleBody);
-            // Split by double newline or group sentences into readable paragraphs
+            // Split HTML paragraphs (<p>...</p>, <br>) or double newlines into clean text paragraphs
             const rawChunks = rawBody
+              .replace(/<\/(?:p|div|li|h[1-6])>/gi, '\n\n')
+              .replace(/<(?:p|div|li|h[1-6])(?:\s[^>]*)?>/gi, '\n\n')
+              .replace(/<br\s*\/?>/gi, '\n\n')
               .split(/\n\s*\n|\r\n\s*\r\n/)
-              .map((c) => c.trim())
+              .map((c) => stripHtml(c))
               .filter(Boolean);
 
             if (rawChunks.length >= 2) {
@@ -266,7 +242,8 @@ export async function fetchSourceArticleDetails(url: string): Promise<{
                 addParagraph(chunk);
               }
             } else {
-              const sentences = rawBody
+              const plainBody = stripHtml(rawBody);
+              const sentences = plainBody
                 .split(/(?<=[.!?])\s+(?=[A-Z"“])/)
                 .map((s) => s.trim())
                 .filter((s) => s.length > 25);
@@ -313,12 +290,90 @@ function slugify(text: string): string {
 }
 
 /**
+ * Extracts a clean featured image URL from RSS media tags (<media:thumbnail>, <media:content>, <enclosure>)
+ * or inline HTML <img> fallback without crossing tag boundaries.
+ */
+function extractRssItemImage(block: string, fallbackHtml: string): string | undefined {
+  const extractUrlFromTag = (tag: string): string | undefined => {
+    const match = tag.match(/\burl=["']([^"']+)["']/i);
+    return match?.[1] ? decodeHtmlEntities(match[1].trim()) : undefined;
+  };
+
+  const isNonImageMedia = (tag: string, url: string): boolean => {
+    const typeMatch = tag.match(/\btype=["']([^"']+)["']/i);
+    const mediumMatch = tag.match(/\bmedium=["']([^"']+)["']/i);
+    const mime = typeMatch?.[1]?.toLowerCase() || '';
+    const medium = mediumMatch?.[1]?.toLowerCase() || '';
+    if (mime && !mime.startsWith('image/')) return true;
+    if (medium && medium !== 'image') return true;
+    if (/\.(?:mp4|mp3|m3u8|webm|wav|ogg|pdf)(?:[?#]|$)/i.test(url)) return true;
+    return false;
+  };
+
+  const isExplicitImage = (tag: string, url: string): boolean => {
+    const typeMatch = tag.match(/\btype=["']([^"']+)["']/i);
+    const mediumMatch = tag.match(/\bmedium=["']([^"']+)["']/i);
+    if (typeMatch?.[1]?.toLowerCase().startsWith('image/')) return true;
+    if (mediumMatch?.[1]?.toLowerCase() === 'image') return true;
+    return /\.(?:jpe?g|png|webp|avif|gif)(?:[?#]|$)/i.test(url);
+  };
+
+  // Priority order: <media:thumbnail>, <media:content>, <enclosure>
+  const tagPatterns = [
+    /<media:thumbnail\b[^>]*>/gi,
+    /<media:content\b[^>]*>/gi,
+    /<enclosure\b[^>]*>/gi,
+  ];
+
+  let fallbackCandidate: string | undefined;
+
+  for (const pattern of tagPatterns) {
+    const tags = block.match(pattern) || [];
+    for (const tag of tags) {
+      const url = extractUrlFromTag(tag);
+      if (!url || !url.startsWith('http')) continue;
+      if (isNonImageMedia(tag, url)) continue;
+
+      if (isExplicitImage(tag, url)) {
+        return url;
+      }
+      if (!fallbackCandidate) {
+        fallbackCandidate = url;
+      }
+    }
+  }
+
+  if (fallbackCandidate) {
+    return fallbackCandidate;
+  }
+
+  // Fallback to inline <img> inside decoded description / content:encoded
+  const imgMatch = decodeHtmlEntities(fallbackHtml).match(
+    /<img[^>]+src=["'](https?:\/\/[^"']+)["']/i,
+  );
+  if (imgMatch && imgMatch[1]) {
+    return decodeHtmlEntities(imgMatch[1].trim());
+  }
+
+  return undefined;
+}
+
+/**
  * Fetches and parses RSS feeds into structured RssFeedItems.
- * Supports world, politics, economy, science, and tech news wire feeds.
+ * Supports world, sports, politics, economy, science, and tech news wire feeds.
  */
 export async function fetchRssFeedItems(feedUrl?: string, maxItems: number = 8): Promise<RssFeedItem[]> {
-  const feedsToTry = feedUrl
-    ? [{ name: 'Custom Feed', category: 'NEWS', url: feedUrl }]
+  const matchedFeed = feedUrl ? findFeedByUrl(feedUrl) : undefined;
+  const feedsToTry: FeedSource[] = feedUrl
+    ? [
+        matchedFeed || {
+          name: 'Custom Feed',
+          label: 'Custom Feed',
+          category: 'NEWS',
+          group: 'Custom',
+          url: feedUrl,
+        },
+      ]
     : DEFAULT_FEEDS;
 
   const collected: RssFeedItem[] = [];
@@ -351,7 +406,7 @@ export async function fetchRssFeedItems(feedUrl?: string, maxItems: number = 8):
         const linkMatch =
           block.match(/<link>(?:<!\[CDATA\[)?([\s\S]*?)(?:\]\]>)?<\/link>/i) ||
           block.match(/<guid[^>]*isPermaLink=["']true["'][^>]*>([\s\S]*?)<\/guid>/i);
-        const link = (linkMatch ? linkMatch[1] : '').trim();
+        const link = decodeHtmlEntities(linkMatch ? linkMatch[1] : '').trim();
 
         // 3. Description & Content:Encoded
         const encodedMatch = block.match(
@@ -372,42 +427,35 @@ export async function fetchRssFeedItems(feedUrl?: string, maxItems: number = 8):
         const rawCat = catMatch ? decodeHtmlEntities(catMatch[1]).toUpperCase() : '';
 
         let detectedCategory = feed.category || 'NEWS';
-        if (rawCat.includes('WORLD') || rawCat.includes('INTERNATIONAL') || rawCat.includes('GLOBAL')) {
-          detectedCategory = 'WORLD';
-        } else if (rawCat.includes('POLITIC') || rawCat.includes('GOV')) {
-          detectedCategory = 'POLITICS';
-        } else if (rawCat.includes('BUSINESS') || rawCat.includes('ECONOM') || rawCat.includes('MARKET')) {
-          detectedCategory = 'ECONOMY';
-        } else if (rawCat.includes('SCIENCE') || rawCat.includes('SPACE') || rawCat.includes('CLIMATE')) {
-          detectedCategory = 'SCIENCE';
-        } else if (rawCat.includes('TECH') || rawCat.includes('SOFTWARE') || rawCat.includes('AI')) {
-          detectedCategory = 'TECHNOLOGY';
+        if (feed.category !== 'SPORTS') {
+          if (
+            rawCat.includes('SPORT') ||
+            rawCat.includes('FOOTBALL') ||
+            rawCat.includes('CRICKET') ||
+            rawCat.includes('FORMULA 1') ||
+            rawCat.includes('TENNIS') ||
+            rawCat.includes('RUGBY')
+          ) {
+            detectedCategory = 'SPORTS';
+          } else if (rawCat.includes('WORLD') || rawCat.includes('INTERNATIONAL') || rawCat.includes('GLOBAL')) {
+            detectedCategory = 'WORLD';
+          } else if (rawCat.includes('POLITIC') || rawCat.includes('GOV')) {
+            detectedCategory = 'POLITICS';
+          } else if (rawCat.includes('BUSINESS') || rawCat.includes('ECONOM') || rawCat.includes('MARKET')) {
+            detectedCategory = 'ECONOMY';
+          } else if (rawCat.includes('SCIENCE') || rawCat.includes('SPACE') || rawCat.includes('CLIMATE')) {
+            detectedCategory = 'SCIENCE';
+          } else if (rawCat.includes('TECH') || rawCat.includes('SOFTWARE') || rawCat.includes('AI')) {
+            detectedCategory = 'TECHNOLOGY';
+          }
         }
 
         // 5. PubDate
         const dateMatch = block.match(/<pubDate>([\s\S]*?)<\/pubDate>/i);
         const pubDate = dateMatch ? dateMatch[1].trim() : new Date().toUTCString();
 
-        // 6. Thumbnail Image
-        let imageUrl: string | undefined;
-        const mediaMatch = block.match(
-          /<(?:media:thumbnail|media:content|enclosure)[\s\S]*?url=["']([^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']/i
-        );
-        if (mediaMatch && mediaMatch[1]) {
-          imageUrl = mediaMatch[1];
-        } else {
-          const anyMedia = block.match(/<media:(?:thumbnail|content)[^>]*url=["']([^"']+)["']/i);
-          if (anyMedia && anyMedia[1]) {
-            imageUrl = anyMedia[1];
-          } else {
-            const imgMatch = (rawEncoded || rawDesc).match(
-              /<img[^>]+src=["']([^"']+\.(?:jpg|jpeg|png|webp)[^"']*)["']/i
-            );
-            if (imgMatch && imgMatch[1]) {
-              imageUrl = imgMatch[1];
-            }
-          }
-        }
+        // 6. Thumbnail Image (<media:thumbnail>, <media:content>, <enclosure>, inline <img>)
+        let imageUrl = extractRssItemImage(block, rawEncoded || rawDesc);
 
         // Upgrade BBC thumbnails from standard low-res (240) to crystal-clear high-res (1024)
         if (imageUrl && imageUrl.includes('ichef.bbci.co.uk/ace/standard/')) {
@@ -583,7 +631,8 @@ export async function processWithAi(
     process.env.GEMINI_API_KEY?.trim() ||
     process.env.GOOGLE_API_KEY?.trim();
 
-  const combinedSourceText = [item.description, ...scrapedParagraphs].filter(Boolean).join('\n\n');
+  const cleanSummary = stripHtml(item.description || '');
+  const combinedSourceText = [cleanSummary, ...scrapedParagraphs].filter(Boolean).join('\n\n');
 
   if (apiKey && combinedSourceText.split(/\s+/).length >= 120) {
     try {
@@ -592,6 +641,7 @@ You are a factual news wire editor. Below is the verified source reporting for a
 
 Headline: "${item.title}"
 Source: ${item.source}
+Default Category: ${factualArticle.category}
 Verified Source Text:
 """
 ${combinedSourceText.slice(0, 5000)}
@@ -603,12 +653,12 @@ STRICT FACTUAL RULES (CRITICAL):
 3. DO NOT add generic filler sentences like "Officials continue to monitor the situation" or "This reflects ongoing global developments". Every sentence must contain specific factual details from the source.
 4. Keep the headline accurate to the original story.
 5. Provide a 2-sentence factual summary as the excerpt (140–210 characters).
-6. Choose the best category from: ["WORLD", "POLITICS", "ECONOMY", "SCIENCE", "TECHNOLOGY", "CULTURE", "SPORTS", "NEWS"].
+6. Choose the best category from: ["WORLD", "POLITICS", "ECONOMY", "SCIENCE", "TECHNOLOGY", "CULTURE", "SPORTS", "NEWS"]. If Default Category is "SPORTS", keep "SPORTS".
 7. Return ONLY valid JSON with no markdown backticks:
 {
   "title": "Factual headline",
   "excerpt": "Two-sentence factual summary...",
-  "category": "WORLD",
+  "category": "${factualArticle.category}",
   "content": "Multi-paragraph factual news report in markdown..."
 }
 `;
@@ -640,7 +690,10 @@ STRICT FACTUAL RULES (CRITICAL):
         if (parsed.title && parsed.content && parsed.content.split(/\s+/).length >= 100) {
           articleTitle = parsed.title.trim();
           articleExcerpt = parsed.excerpt?.trim() || factualArticle.excerpt;
-          articleCategory = parsed.category?.toUpperCase() || factualArticle.category;
+          articleCategory =
+            factualArticle.category === 'SPORTS'
+              ? 'SPORTS'
+              : parsed.category?.toUpperCase() || factualArticle.category;
           const attribution =
             item.source && item.link
               ? `\n\n---\n*Source: Verified reporting from [${item.source}](${item.link}).*`

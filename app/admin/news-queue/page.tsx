@@ -5,6 +5,7 @@ import Link from 'next/link';
 import Image from 'next/image';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import { RSS_FEED_GROUPS, SUPPORTED_FEEDS } from '@/lib/rssFeeds';
 
 interface PostData {
   id: number;
@@ -49,7 +50,7 @@ export default function AdminNewsQueuePage() {
   const [loading, setLoading] = useState(true);
   const [fetchingRss, setFetchingRss] = useState(false);
   const [searchQuery, setSearchQuery] = useState('');
-  const [selectedFeed, setSelectedFeed] = useState('https://feeds.bbci.co.uk/news/world/rss.xml');
+  const [selectedFeed, setSelectedFeed] = useState(SUPPORTED_FEEDS[0].url);
   const [fetchLimit, setFetchLimit] = useState(5);
   const [customApiKey, setCustomApiKey] = useState('');
   const [showSettings, setShowSettings] = useState(false);
@@ -441,30 +442,18 @@ export default function AdminNewsQueuePage() {
                     onChange={(e) => setSelectedFeed(e.target.value)}
                     className="w-full rounded-md border border-zinc-700 bg-zinc-800 px-3 py-2 text-white focus:border-[#1365A4] focus:outline-none"
                   >
-                    <optgroup label="🌍 World & Global News">
-                      <option value="https://feeds.bbci.co.uk/news/world/rss.xml">BBC News (World News Wire)</option>
-                      <option value="https://feeds.bbci.co.uk/news/rss.xml">BBC News (Top Global Headlines)</option>
-                      <option value="https://news.google.com/rss/headlines/section/topic/WORLD?hl=en-US&gl=US&ceid=US:en">Google News (International World)</option>
-                      <option value="https://news.google.com/rss?hl=en-US&gl=US&ceid=US:en">Google News (Top Headlines)</option>
-                      <option value="https://feeds.npr.org/1001/rss.xml">NPR News (Top Stories)</option>
-                      <option value="https://www.theguardian.com/world/rss">The Guardian (World)</option>
-                      <option value="https://www.aljazeera.com/xml/rss/all.xml">Al Jazeera (Global Wire)</option>
-                    </optgroup>
-                    <optgroup label="📈 Economy & Markets">
-                      <option value="https://www.cnbc.com/id/100727362/device/rss/rss.html">CNBC (International Markets)</option>
-                      <option value="https://news.google.com/rss/headlines/section/topic/BUSINESS?hl=en-US&gl=US&ceid=US:en">Google News (Business & Economy)</option>
-                    </optgroup>
-                    <optgroup label="🔬 Science & Environment">
-                      <option value="https://www.sciencedaily.com/rss/top/science.xml">Science Daily (Top Science)</option>
-                      <option value="https://news.google.com/rss/headlines/section/topic/SCIENCE?hl=en-US&gl=US&ceid=US:en">Google News (Science & Space)</option>
-                    </optgroup>
-                    <optgroup label="💻 Technology & Innovation">
-                      <option value="https://techcrunch.com/feed/">TechCrunch (Tech & Startups)</option>
-                      <option value="https://feeds.arstechnica.com/arstechnica/index">Ars Technica (Hardware & Policy)</option>
-                    </optgroup>
+                    {RSS_FEED_GROUPS.map((group) => (
+                      <optgroup key={group.label} label={group.label}>
+                        {group.feeds.map((feed) => (
+                          <option key={feed.url} value={feed.url}>
+                            {feed.label}
+                          </option>
+                        ))}
+                      </optgroup>
+                    ))}
                   </select>
                   <p className="mt-1 text-[11px] text-zinc-400">
-                    Curate from global world wires, economy, science, and tech.
+                    Curate from global world wires, sports, economy, science, and tech.
                   </p>
                 </div>
 
