@@ -55,6 +55,7 @@ export default function AdminNewsQueuePage() {
   const [customApiKey, setCustomApiKey] = useState('');
   const [showSettings, setShowSettings] = useState(false);
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [dbWarning, setDbWarning] = useState<{ message: string; isQuotaExceeded: boolean } | null>(null);
 
   // Editor Modal State
   const [activeDraft, setActiveDraft] = useState<PostData | null>(null);
@@ -103,6 +104,16 @@ export default function AdminNewsQueuePage() {
       const res = await fetch('/api/posts?status=all');
       const data = await res.json();
       if (data.success) {
+        if (data.fromFallback || data.dbError) {
+          setDbWarning({
+            message:
+              data.dbError ||
+              'Database is temporarily unavailable. Showing local fallback files only.',
+            isQuotaExceeded: Boolean(data.dbQuotaExceeded),
+          });
+        } else {
+          setDbWarning(null);
+        }
         // Filter strictly to drafts and pending review
         const allPosts: PostData[] = data.posts || [];
         const filtered = allPosts.filter(
@@ -479,6 +490,36 @@ export default function AdminNewsQueuePage() {
 
       {/* Main Container */}
       <main className="mx-auto max-w-7xl px-4 py-8 sm:px-6">
+        {dbWarning && (
+          <div
+            role="alert"
+            className={`mb-6 rounded-lg border px-4 py-3.5 text-xs leading-relaxed ${
+              dbWarning.isQuotaExceeded
+                ? 'border-amber-500/50 bg-amber-950/60 text-amber-100'
+                : 'border-red-500/50 bg-red-950/60 text-red-100'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div>
+                <p className="font-bold uppercase tracking-wider text-amber-300">
+                  {dbWarning.isQuotaExceeded
+                    ? 'Database Quota Exceeded — Queue Cannot Reach Neon PostgreSQL'
+                    : 'Database Unreachable — Queue Cannot Reach Neon PostgreSQL'}
+                </p>
+                <p className="mt-1 opacity-90">{dbWarning.message}</p>
+              </div>
+              <a
+                href="https://console.neon.tech/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="shrink-0 rounded-md border border-current/30 bg-black/30 px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider hover:bg-black/50 transition-colors"
+              >
+                Open Neon Console ↗
+              </a>
+            </div>
+          </div>
+        )}
+
         {/* Notification Toast */}
         {notification && (
           <div

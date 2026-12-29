@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { updatePost, deletePost } from '@/lib/posts';
-import { revalidatePath } from 'next/cache';
+import { updatePost, deletePost, invalidatePostsCache } from '@/lib/posts';
 import { ADMIN_COOKIE_NAME, verifySessionToken } from '@/lib/auth';
 import {
   validateApiOrigin,
@@ -44,11 +43,7 @@ export async function PUT(request: NextRequest, { params }: RouteContext) {
     const body = await request.json();
     const updated = await updatePost(numericId, body);
 
-    revalidatePath('/');
-    revalidatePath('/news');
-    if (updated.slug) {
-      revalidatePath(`/posts/${updated.slug}`);
-    }
+    invalidatePostsCache({ slug: updated.slug, category: updated.category });
 
     return NextResponse.json(
       { success: true, post: updated },
@@ -91,8 +86,7 @@ export async function DELETE(request: NextRequest, { params }: RouteContext) {
 
     await deletePost(numericId);
 
-    revalidatePath('/');
-    revalidatePath('/news');
+    invalidatePostsCache();
     return NextResponse.json(
       { success: true },
       { headers: getCorsHeaders(request) },

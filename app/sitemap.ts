@@ -1,5 +1,5 @@
 import type { MetadataRoute } from 'next';
-import { getAllPosts } from '@/lib/posts';
+import { getPublishedPostSlugs } from '@/lib/posts';
 
 const SITE_URL = 'https://veninfotech.net';
 
@@ -69,7 +69,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   }
 
   try {
-    const posts = await getAllPosts('published');
+    const posts = await getPublishedPostSlugs();
     for (const post of posts) {
       routes.push({
         url: `${SITE_URL}/posts/${post.slug}`,

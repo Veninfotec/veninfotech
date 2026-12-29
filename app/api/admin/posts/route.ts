@@ -1,8 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { revalidatePath } from 'next/cache';
 import { sql } from '@/lib/db';
+import { invalidatePostsCache } from '@/lib/posts';
 import { ADMIN_COOKIE_NAME, verifySessionToken } from '@/lib/auth';
 import {
   validateApiOrigin,
@@ -134,11 +134,8 @@ ${cleanContent}
       console.info('Filesystem write skipped (read-only environment / Vercel):', fsErr instanceof Error ? fsErr.message : fsErr);
     }
 
-    // 5. Revalidate Next.js cache so the article appears immediately
-    revalidatePath('/');
-    revalidatePath('/news');
-    revalidatePath(`/posts/${finalSlug}`);
-    revalidatePath(`/category/${cleanCategory.toLowerCase()}`);
+    // 5. Invalidate Next.js cache tags and routes so the article appears immediately
+    invalidatePostsCache({ slug: finalSlug, category: cleanCategory });
 
     return NextResponse.json(
       {

@@ -7,8 +7,16 @@ import { getDayGroupedNews } from '@/lib/posts';
 
 export const instant = false;
 
-function getReadTimeMinutes(content?: string, excerpt?: string): number {
-  const text = `${content || ''} ${excerpt || ''}`.trim();
+function getReadTimeMinutes(content?: string, excerpt?: string, contentLength?: number): number {
+  if (content && content.trim()) {
+    const words = `${content} ${excerpt || ''}`.trim().split(/\s+/).length;
+    return Math.max(1, Math.min(10, Math.round(words / 180)));
+  }
+  if (typeof contentLength === 'number' && contentLength > 0) {
+    const approxWords = contentLength / 5.5;
+    return Math.max(1, Math.min(10, Math.round(approxWords / 180)));
+  }
+  const text = (excerpt || '').trim();
   if (!text) return 1;
   const words = text.split(/\s+/).length;
   return Math.max(1, Math.min(10, Math.round(words / 180)));
@@ -202,7 +210,7 @@ export default async function NewsPage() {
                               <div className="flex flex-wrap items-center gap-2 text-[11px] font-semibold text-neutral-400 uppercase tracking-wider mb-2.5">
                                 <span>{post.date}</span>
                                 <span>•</span>
-                                <span>{getReadTimeMinutes(post.content, post.excerpt)} min read</span>
+                                <span>{getReadTimeMinutes(post.content, post.excerpt, post.contentLength)} min read</span>
                                 <span>•</span>
                                 <span>{post.author || 'Newsroom'}</span>
                               </div>
@@ -324,7 +332,7 @@ export default async function NewsPage() {
                                     <span>•</span>
                                     <span>{post.date}</span>
                                     <span>•</span>
-                                    <span>{getReadTimeMinutes(post.content, post.excerpt)} min read</span>
+                                    <span>{getReadTimeMinutes(post.content, post.excerpt, post.contentLength)} min read</span>
                                     <span>•</span>
                                     <span>By {post.author || 'Newsroom'}</span>
                                     {post.is_breaking && (

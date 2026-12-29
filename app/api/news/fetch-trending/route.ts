@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { ADMIN_COOKIE_NAME, verifySessionToken } from '@/lib/auth';
 import { curateTrendingNewsDrafts, SUPPORTED_FEEDS } from '@/lib/aiNews';
+import { invalidatePostsCache } from '@/lib/posts';
 import {
   validateApiOrigin,
   getCorsHeaders,
@@ -45,6 +46,10 @@ export async function POST(request: NextRequest) {
       apiKey: typeof apiKey === 'string' ? apiKey.trim() : undefined,
       feedUrl: typeof feedUrl === 'string' && feedUrl.startsWith('http') ? feedUrl.trim() : undefined,
     });
+
+    if (result.created.length > 0) {
+      invalidatePostsCache();
+    }
 
     return NextResponse.json(
       {

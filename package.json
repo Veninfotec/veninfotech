@@ -7,7 +7,8 @@
     "build": "next build",
     "start": "next start",
     "lint": "eslint",
-    "db:migrate": "node --env-file=.env.local scripts/migrate.mjs"
+    "db:migrate": "node --env-file=.env.local scripts/migrate.mjs",
+    "backup:posts": "node --env-file=.env.local scripts/backup-posts.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.1152.0",

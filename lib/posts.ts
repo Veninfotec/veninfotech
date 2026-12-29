@@ -1,8 +1,36 @@
 import { cache } from 'react';
+import { cacheLife, cacheTag, revalidatePath, revalidateTag } from 'next/cache';
 import { sql } from '@/lib/db';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import matter from 'gray-matter';
+
+export const POSTS_CACHE_TAG = 'posts';
+export const POSTS_LIST_CACHE_TAG = 'posts-list';
+
+export function getPostCacheTag(slug: string): string {
+  return `post-${slug}`;
+}
+
+export function invalidatePostsCache(options?: { slug?: string; category?: string }): void {
+  revalidateTag(POSTS_CACHE_TAG, { expire: 0 });
+  revalidateTag(POSTS_LIST_CACHE_TAG, { expire: 0 });
+  revalidatePath('/');
+  revalidatePath('/news');
+  revalidatePath('/sitemap.xml');
+
+  if (options?.slug) {
+    revalidateTag(getPostCacheTag(options.slug), { expire: 0 });
+    revalidatePath(`/posts/${options.slug}`);
+  }
+
+  if (options?.category) {
+    const slug = options.category.trim().toLowerCase().replace(/[^a-z0-9]+/g, '-');
+    if (slug) {
+      revalidatePath(`/category/${slug}`);
+    }
+  }
+}
 
 export interface Post {
   id?: number;
@@ -12,6 +40,7 @@ export interface Post {
   timestamp: number;
   excerpt: string;
   content?: string;
+  contentLength?: number;
   category: string;
   image: string;
   status: 'draft' | 'pending_review' | 'published';
@@ -19,6 +48,13 @@ export interface Post {
   views: number;
   is_breaking?: boolean;
   post_type?: 'blog' | 'news';
+}
+
+export interface PostsQueryResult {
+  posts: Post[];
+  dbError: string | null;
+  dbQuotaExceeded: boolean;
+  fromFallback: boolean;
 }
 
 /**
@@ -61,6 +97,7 @@ interface DbPostRow {
   title: string;
   excerpt: string | null;
   content?: string | null;
+  content_length?: number | string | null;
   category: string | null;
   image: string | null;
   status: string | null;
@@ -71,6 +108,28 @@ interface DbPostRow {
   views?: number | string | null;
 }
 
+function classifyDbError(err: unknown): { message: string; isQuotaExceeded: boolean } {
+  const raw = err instanceof Error ? err.message : String(err ?? 'Database connection failed');
+  const lower = raw.toLowerCase();
+  const isQuotaExceeded =
+    lower.includes('402') ||
+    lower.includes('exceeded the quota') ||
+    lower.includes('quota');
+
+  if (isQuotaExceeded) {
+    return {
+      message:
+        'Neon PostgreSQL quota exceeded (HTTP 402). Your database posts are safe, but queries are temporarily paused until quota resets or is upgraded.',
+      isQuotaExceeded: true,
+    };
+  }
+
+  return {
+    message: raw,
+    isQuotaExceeded: false,
+  };
+}
+
 function mapDbRowToPost(r: DbPostRow): Post {
   const { label, timestamp } = formatTimestamp(r.created_at);
   const rawPostType = r.post_type as 'blog' | 'news' | undefined;
@@ -78,6 +137,12 @@ function mapDbRowToPost(r: DbPostRow): Post {
     rawPostType === 'news' || isNewsArticle({ category: r.category, is_breaking: Boolean(r.is_breaking) })
       ? 'news'
       : 'blog';
+  const contentLength =
+    r.content_length !== undefined && r.content_length !== null
+      ? Number(r.content_length)
+      : r.content
+      ? r.content.length
+      : undefined;
 
   return {
     id: r.id,
@@ -87,6 +152,7 @@ function mapDbRowToPost(r: DbPostRow): Post {
     timestamp,
     excerpt: r.excerpt || '',
     content: r.content || '',
+    contentLength,
     category: r.category || 'TECH',
     image: r.image || '/images/hero/hero-bg.jpg',
     status: (r.status as 'draft' | 'pending_review' | 'published') || 'published',
@@ -97,7 +163,11 @@ function mapDbRowToPost(r: DbPostRow): Post {
   };
 }
 
-async function readLocalMarkdownPosts(excludeSlugs?: Set<string>): Promise<Post[]> {
+async function readLocalMarkdownPosts(
+  excludeSlugs?: Set<string>,
+  options: { includeContent?: boolean } = {},
+): Promise<Post[]> {
+  const includeContent = options.includeContent ?? true;
   try {
     const files = (await fs.readdir(CONTENT_DIR)).filter((f) => f.endsWith('.md'));
     const targetFiles = excludeSlugs
@@ -125,7 +195,8 @@ async function readLocalMarkdownPosts(excludeSlugs?: Set<string>): Promise<Post[
           date: label,
           timestamp,
           excerpt: String(data.excerpt || ''),
-          content,
+          content: includeContent ? content : '',
+          contentLength: content.length,
           category,
           image: String(data.image || '/images/hero/hero-bg.jpg'),
           status: (data.status as 'draft' | 'pending_review' | 'published') || 'published',
@@ -156,86 +227,252 @@ function categoriesMatch(a?: string | null, b?: string | null): boolean {
 }
 
 /**
- * Fetch all posts with option to filter by status.
- * Public views (homepage, hero, news list) use 'published'.
- * Admin studio uses 'all' or 'draft'.
+ * Cached lightweight query for all published post summaries (omits heavy `content` column).
+ * Revalidated automatically when Admin creates, updates, publishes, or deletes a post.
  */
-export const getAllPosts = cache(
-  async (statusFilter: 'published' | 'draft' | 'pending_review' | 'all' = 'published'): Promise<Post[]> => {
-    try {
-      let query;
-      if (statusFilter === 'all') {
-        query = sql`
-          SELECT 
-            p.id,
-            p.slug,
-            p.title,
-            p.excerpt,
-            p.content,
-            p.category,
-            p.image,
-            p.status,
-            p.author,
-            COALESCE(p.is_breaking, false) AS is_breaking,
-            COALESCE(p.post_type, 'blog') AS post_type,
-            p.created_at,
-            COALESCE(v.view_count, p.views, 0) AS views
-          FROM posts p
-          LEFT JOIN post_views v ON p.slug = v.slug
-          ORDER BY p.created_at DESC
-        `;
-      } else {
-        query = sql`
-          SELECT 
-            p.id,
-            p.slug,
-            p.title,
-            p.excerpt,
-            p.content,
-            p.category,
-            p.image,
-            p.status,
-            p.author,
-            COALESCE(p.is_breaking, false) AS is_breaking,
-            COALESCE(p.post_type, 'blog') AS post_type,
-            p.created_at,
-            COALESCE(v.view_count, p.views, 0) AS views
-          FROM posts p
-          LEFT JOIN post_views v ON p.slug = v.slug
-          WHERE p.status = ${statusFilter}
-          ORDER BY p.created_at DESC
-        `;
-      }
+async function getCachedPublishedPostSummaries(): Promise<Post[]> {
+  'use cache';
+  cacheTag(POSTS_CACHE_TAG, POSTS_LIST_CACHE_TAG);
 
-      const rows = await query;
+  try {
+    const rows = await sql`
+      SELECT
+        p.id,
+        p.slug,
+        p.title,
+        p.excerpt,
+        LENGTH(COALESCE(p.content, '')) AS content_length,
+        p.category,
+        p.image,
+        p.status,
+        p.author,
+        COALESCE(p.is_breaking, false) AS is_breaking,
+        COALESCE(p.post_type, 'blog') AS post_type,
+        p.created_at,
+        COALESCE(v.view_count, p.views, 0) AS views
+      FROM posts p
+      LEFT JOIN post_views v ON p.slug = v.slug
+      WHERE p.status = 'published'
+      ORDER BY p.created_at DESC
+    `;
 
-      if (rows && rows.length > 0) {
-        const dbPosts = (rows as unknown as DbPostRow[]).map(mapDbRowToPost);
+    cacheLife({ stale: 300, revalidate: 600, expire: 3600 });
 
-        // Also check if any markdown files exist on disk that are not yet in the DB
-        const existingSlugs = new Set(dbPosts.map((p) => p.slug));
-        const extraPosts = await readLocalMarkdownPosts(existingSlugs);
-        if (extraPosts.length > 0) {
-          const filteredExtra =
-            statusFilter === 'all'
-              ? extraPosts
-              : extraPosts.filter((p) => p.status === statusFilter);
-          return [...dbPosts, ...filteredExtra].toSorted((a, b) => b.timestamp - a.timestamp);
-        }
+    const dbPosts = rows && rows.length > 0
+      ? (rows as unknown as DbPostRow[]).map(mapDbRowToPost)
+      : [];
 
-        return dbPosts;
-      }
-    } catch (err) {
-      console.warn('Neon DB posts query failed, falling back to local files if any:', err);
+    const existingSlugs = new Set(dbPosts.map((p) => p.slug));
+    const extraPosts = (await readLocalMarkdownPosts(existingSlugs, { includeContent: false })).filter(
+      (p) => p.status === 'published',
+    );
+
+    if (extraPosts.length > 0) {
+      return [...dbPosts, ...extraPosts].toSorted((a, b) => b.timestamp - a.timestamp);
     }
 
-    // Fallback: Read local markdown files if DB is unreachable or empty
-    const parsedPosts = await readLocalMarkdownPosts();
+    return dbPosts;
+  } catch (err) {
+    // Short cache window on fallback so recovery is fast once DB unlocks without hammering Neon
+    cacheLife({ stale: 0, revalidate: 15, expire: 30 });
+    console.warn('Neon DB posts query failed, falling back to local files if any:', err);
+
+    const parsedPosts = await readLocalMarkdownPosts(undefined, { includeContent: false });
+    return parsedPosts
+      .filter((p) => p.status === 'published')
+      .toSorted((a, b) => b.timestamp - a.timestamp);
+  }
+}
+
+/**
+ * Cached ultra-lightweight query for sitemap generation (slug + created_at only).
+ */
+export async function getPublishedPostSlugs(): Promise<Array<{ slug: string; timestamp: number }>> {
+  'use cache';
+  cacheTag(POSTS_CACHE_TAG, POSTS_LIST_CACHE_TAG);
+
+  try {
+    const rows = await sql`
+      SELECT p.slug, p.created_at
+      FROM posts p
+      WHERE p.status = 'published'
+      ORDER BY p.created_at DESC
+    `;
+
+    cacheLife({ stale: 300, revalidate: 900, expire: 3600 });
+
+    const dbItems = (rows || []).map((r) => ({
+      slug: String(r.slug),
+      timestamp: formatTimestamp(r.created_at as string | Date).timestamp,
+    }));
+
+    const existingSlugs = new Set(dbItems.map((i) => i.slug));
+    const localPosts = (await readLocalMarkdownPosts(existingSlugs, { includeContent: false }))
+      .filter((p) => p.status === 'published')
+      .map((p) => ({ slug: p.slug, timestamp: p.timestamp }));
+
+    return [...dbItems, ...localPosts].toSorted((a, b) => b.timestamp - a.timestamp);
+  } catch (err) {
+    cacheLife({ stale: 0, revalidate: 15, expire: 30 });
+    console.warn('Neon DB sitemap slug query failed, falling back to local files:', err);
+
+    const localPosts = await readLocalMarkdownPosts(undefined, { includeContent: false });
+    return localPosts
+      .filter((p) => p.status === 'published')
+      .map((p) => ({ slug: p.slug, timestamp: p.timestamp }))
+      .toSorted((a, b) => b.timestamp - a.timestamp);
+  }
+}
+
+/**
+ * Uncached query with database health metadata (used by Admin studio & API endpoints).
+ */
+export async function getPostsWithStatus(
+  statusFilter: 'published' | 'draft' | 'pending_review' | 'all' = 'all',
+  options: { includeContent?: boolean } = {},
+): Promise<PostsQueryResult> {
+  const includeContent = options.includeContent ?? true;
+
+  try {
+    let rows;
+    if (statusFilter === 'all') {
+      rows = includeContent
+        ? await sql`
+            SELECT
+              p.id,
+              p.slug,
+              p.title,
+              p.excerpt,
+              p.content,
+              p.category,
+              p.image,
+              p.status,
+              p.author,
+              COALESCE(p.is_breaking, false) AS is_breaking,
+              COALESCE(p.post_type, 'blog') AS post_type,
+              p.created_at,
+              COALESCE(v.view_count, p.views, 0) AS views
+            FROM posts p
+            LEFT JOIN post_views v ON p.slug = v.slug
+            ORDER BY p.created_at DESC
+          `
+        : await sql`
+            SELECT
+              p.id,
+              p.slug,
+              p.title,
+              p.excerpt,
+              LENGTH(COALESCE(p.content, '')) AS content_length,
+              p.category,
+              p.image,
+              p.status,
+              p.author,
+              COALESCE(p.is_breaking, false) AS is_breaking,
+              COALESCE(p.post_type, 'blog') AS post_type,
+              p.created_at,
+              COALESCE(v.view_count, p.views, 0) AS views
+            FROM posts p
+            LEFT JOIN post_views v ON p.slug = v.slug
+            ORDER BY p.created_at DESC
+          `;
+    } else {
+      rows = includeContent
+        ? await sql`
+            SELECT
+              p.id,
+              p.slug,
+              p.title,
+              p.excerpt,
+              p.content,
+              p.category,
+              p.image,
+              p.status,
+              p.author,
+              COALESCE(p.is_breaking, false) AS is_breaking,
+              COALESCE(p.post_type, 'blog') AS post_type,
+              p.created_at,
+              COALESCE(v.view_count, p.views, 0) AS views
+            FROM posts p
+            LEFT JOIN post_views v ON p.slug = v.slug
+            WHERE p.status = ${statusFilter}
+            ORDER BY p.created_at DESC
+          `
+        : await sql`
+            SELECT
+              p.id,
+              p.slug,
+              p.title,
+              p.excerpt,
+              LENGTH(COALESCE(p.content, '')) AS content_length,
+              p.category,
+              p.image,
+              p.status,
+              p.author,
+              COALESCE(p.is_breaking, false) AS is_breaking,
+              COALESCE(p.post_type, 'blog') AS post_type,
+              p.created_at,
+              COALESCE(v.view_count, p.views, 0) AS views
+            FROM posts p
+            LEFT JOIN post_views v ON p.slug = v.slug
+            WHERE p.status = ${statusFilter}
+            ORDER BY p.created_at DESC
+          `;
+    }
+
+    const dbPosts = rows && rows.length > 0
+      ? (rows as unknown as DbPostRow[]).map(mapDbRowToPost)
+      : [];
+
+    const existingSlugs = new Set(dbPosts.map((p) => p.slug));
+    const extraPosts = await readLocalMarkdownPosts(existingSlugs, { includeContent });
+    const filteredExtra =
+      statusFilter === 'all'
+        ? extraPosts
+        : extraPosts.filter((p) => p.status === statusFilter);
+
+    const combined =
+      filteredExtra.length > 0
+        ? [...dbPosts, ...filteredExtra].toSorted((a, b) => b.timestamp - a.timestamp)
+        : dbPosts;
+
+    return {
+      posts: combined,
+      dbError: null,
+      dbQuotaExceeded: false,
+      fromFallback: false,
+    };
+  } catch (err) {
+    const classified = classifyDbError(err);
+    console.warn('Neon DB posts query failed, falling back to local files if any:', err);
+
+    const parsedPosts = await readLocalMarkdownPosts(undefined, { includeContent });
     const filtered =
       statusFilter === 'all'
         ? parsedPosts
         : parsedPosts.filter((p) => p.status === statusFilter);
-    return filtered.toSorted((a, b) => b.timestamp - a.timestamp);
+
+    return {
+      posts: filtered.toSorted((a, b) => b.timestamp - a.timestamp),
+      dbError: classified.message,
+      dbQuotaExceeded: classified.isQuotaExceeded,
+      fromFallback: true,
+    };
+  }
+}
+
+/**
+ * Fetch all posts with option to filter by status.
+ * Public views ('published') use cached lightweight summaries without heavy `content`.
+ * Admin views ('all' / 'draft' / 'pending_review') fetch live uncached rows including `content`.
+ */
+export const getAllPosts = cache(
+  async (statusFilter: 'published' | 'draft' | 'pending_review' | 'all' = 'published'): Promise<Post[]> => {
+    if (statusFilter === 'published') {
+      return getCachedPublishedPostSummaries();
+    }
+
+    const result = await getPostsWithStatus(statusFilter, { includeContent: true });
+    return result.posts;
   },
 );
 
@@ -270,13 +507,43 @@ export const getPostsByCategory = cache(async (categorySlug: string): Promise<Po
   });
 });
 
+async function readLocalPostBySlug(slug: string): Promise<Post | null> {
+  try {
+    const filePath = path.join(CONTENT_DIR, `${slug}.md`);
+    const raw = await fs.readFile(filePath, 'utf-8');
+    const { data, content } = matter(raw);
+    const { label, timestamp } = formatTimestamp(data.date || new Date());
+    return {
+      slug,
+      title: String(data.title || slug),
+      date: label,
+      timestamp,
+      excerpt: String(data.excerpt || ''),
+      content,
+      contentLength: content.length,
+      category: String(data.category || 'BLOG'),
+      image: String(data.image || '/images/hero/hero-bg.jpg'),
+      status: (data.status as 'draft' | 'pending_review' | 'published') || 'published',
+      author: String(data.author || 'Editorial Team'),
+      is_breaking: false,
+      post_type: 'blog',
+      views: 0,
+    };
+  } catch {
+    return null;
+  }
+}
+
 /**
- * Fetch a single post by slug (prioritizing database).
+ * Cached single-article lookup for published posts (includes full `content`).
  */
-export const getPostBySlug = cache(async (slug: string): Promise<Post | null> => {
+async function getCachedPublishedPostBySlug(slug: string): Promise<Post | null> {
+  'use cache';
+  cacheTag(POSTS_CACHE_TAG, getPostCacheTag(slug));
+
   try {
     const rows = await sql`
-      SELECT 
+      SELECT
         p.id,
         p.slug,
         p.title,
@@ -293,64 +560,69 @@ export const getPostBySlug = cache(async (slug: string): Promise<Post | null> =>
       FROM posts p
       LEFT JOIN post_views v ON p.slug = v.slug
       WHERE p.slug = ${slug}
+        AND p.status = 'published'
       LIMIT 1
     `;
 
+    cacheLife({ stale: 300, revalidate: 900, expire: 3600 });
+
     if (rows && rows.length > 0) {
-      const r = rows[0];
-      const { label, timestamp } = formatTimestamp(r.created_at);
-      const rawPostType = r.post_type as 'blog' | 'news' | undefined;
-      const inferredType: 'blog' | 'news' =
-        rawPostType === 'news' || isNewsArticle({ category: r.category, is_breaking: Boolean(r.is_breaking) })
-          ? 'news'
-          : 'blog';
-
-      return {
-        id: r.id,
-        slug: r.slug,
-        title: r.title,
-        date: label,
-        timestamp,
-        excerpt: r.excerpt || '',
-        content: r.content || '',
-        category: r.category || 'TECH',
-        image: r.image || '/images/hero/hero-bg.jpg',
-        status: (r.status as 'draft' | 'pending_review' | 'published') || 'published',
-        author: r.author || 'Editorial Team',
-        is_breaking: Boolean(r.is_breaking),
-        post_type: inferredType,
-        views: Number(r.views || 0),
-      };
+      return mapDbRowToPost(rows[0] as unknown as DbPostRow);
     }
-  } catch (err) {
-    console.warn('Neon DB getPostBySlug query failed, checking filesystem:', err);
-  }
 
-  // Fallback: check content directory
-  try {
-    const filePath = path.join(CONTENT_DIR, `${slug}.md`);
-    const raw = await fs.readFile(filePath, 'utf-8');
-    const { data, content } = matter(raw);
-    const { label, timestamp } = formatTimestamp(data.date || new Date());
-    return {
-      slug,
-      title: String(data.title || slug),
-      date: label,
-      timestamp,
-      excerpt: String(data.excerpt || ''),
-      content,
-      category: String(data.category || 'BLOG'),
-      image: String(data.image || '/images/hero/hero-bg.jpg'),
-      status: (data.status as 'draft' | 'pending_review' | 'published') || 'published',
-      author: String(data.author || 'Editorial Team'),
-      is_breaking: false,
-      post_type: 'blog',
-      views: 0,
-    };
-  } catch {
-    return null;
+    const localPost = await readLocalPostBySlug(slug);
+    return localPost && localPost.status === 'published' ? localPost : null;
+  } catch (err) {
+    cacheLife({ stale: 0, revalidate: 15, expire: 30 });
+    console.warn('Neon DB getPostBySlug query failed, checking filesystem:', err);
+    const localPost = await readLocalPostBySlug(slug);
+    return localPost && localPost.status === 'published' ? localPost : null;
   }
-});
+}
+
+/**
+ * Fetch a single post by slug.
+ * Public calls use the Next.js cache for published posts; pass `includeUnpublished: true`
+ * for authenticated admin draft previews (uncached).
+ */
+export const getPostBySlug = cache(
+  async (slug: string, options?: { includeUnpublished?: boolean }): Promise<Post | null> => {
+    if (!options?.includeUnpublished) {
+      return getCachedPublishedPostBySlug(slug);
+    }
+
+    try {
+      const rows = await sql`
+        SELECT
+          p.id,
+          p.slug,
+          p.title,
+          p.excerpt,
+          p.content,
+          p.category,
+          p.image,
+          p.status,
+          p.author,
+          COALESCE(p.is_breaking, false) AS is_breaking,
+          COALESCE(p.post_type, 'blog') AS post_type,
+          p.created_at,
+          COALESCE(v.view_count, p.views, 0) AS views
+        FROM posts p
+        LEFT JOIN post_views v ON p.slug = v.slug
+        WHERE p.slug = ${slug}
+        LIMIT 1
+      `;
+
+      if (rows && rows.length > 0) {
+        return mapDbRowToPost(rows[0] as unknown as DbPostRow);
+      }
+    } catch (err) {
+      console.warn('Neon DB uncached getPostBySlug query failed, checking filesystem:', err);
+    }
+
+    return readLocalPostBySlug(slug);
+  },
+);
 
 function escapeLikePattern(value: string): string {
   return value.replace(/[\\%_]/g, '\\$&');
@@ -422,6 +694,76 @@ export const searchPublishedPosts = cache(async (rawQuery: string): Promise<Post
   return [...dbPosts, ...matchingLocal].toSorted((a, b) => b.timestamp - a.timestamp);
 });
 
+async function getCachedRelatedPosts(
+  currentSlug: string,
+  currentId: number | null,
+  targetCategory: string,
+  limit: number,
+): Promise<Post[]> {
+  'use cache';
+  cacheTag(POSTS_CACHE_TAG, POSTS_LIST_CACHE_TAG);
+
+  let dbPosts: Post[] = [];
+
+  try {
+    const rows = await sql`
+      SELECT
+        p.id,
+        p.slug,
+        p.title,
+        p.excerpt,
+        p.category,
+        p.image,
+        p.status,
+        p.author,
+        COALESCE(p.is_breaking, false) AS is_breaking,
+        COALESCE(p.post_type, 'blog') AS post_type,
+        p.created_at
+      FROM posts p
+      WHERE p.status = 'published'
+        AND p.slug <> ${currentSlug}
+        AND p.id <> ${currentId ?? -1}
+      ORDER BY
+        CASE
+          WHEN UPPER(TRIM(p.category)) = ${targetCategory} THEN 0
+          WHEN ${targetCategory} IN ('TECH', 'TECHNOLOGY') AND UPPER(TRIM(p.category)) IN ('TECH', 'TECHNOLOGY') THEN 0
+          WHEN ${targetCategory} IN ('WORLD', 'WORLD NEWS') AND UPPER(TRIM(p.category)) IN ('WORLD', 'WORLD NEWS') THEN 0
+          ELSE 1
+        END ASC,
+        p.created_at DESC
+      LIMIT ${limit}
+    `;
+
+    cacheLife({ stale: 300, revalidate: 600, expire: 3600 });
+
+    if (rows && rows.length > 0) {
+      dbPosts = (rows as unknown as DbPostRow[]).map(mapDbRowToPost);
+    }
+  } catch (err) {
+    cacheLife({ stale: 0, revalidate: 15, expire: 30 });
+    console.warn('Neon DB getRelatedPosts query failed, falling back to local files:', err);
+  }
+
+  const dbSlugs = new Set(dbPosts.map((p) => p.slug));
+  dbSlugs.add(currentSlug);
+
+  const localPosts = (await readLocalMarkdownPosts(dbSlugs, { includeContent: false })).filter(
+    (p) => p.status === 'published' && p.slug !== currentSlug && (currentId === null || p.id !== currentId),
+  );
+
+  const combined = [...dbPosts, ...localPosts];
+
+  const sameCategory = combined
+    .filter((p) => categoriesMatch(p.category, targetCategory))
+    .toSorted((a, b) => b.timestamp - a.timestamp);
+
+  const otherCategories = combined
+    .filter((p) => !categoriesMatch(p.category, targetCategory))
+    .toSorted((a, b) => b.timestamp - a.timestamp);
+
+  return [...sameCategory, ...otherCategories].slice(0, limit);
+}
+
 /**
  * Fetch up to `limit` published related posts for a given article, excluding the current article.
  * Priority:
@@ -436,63 +778,7 @@ export const getRelatedPosts = cache(
     const targetCategory = (currentPost.category || '').trim().toUpperCase();
     const currentSlug = currentPost.slug;
     const currentId = typeof currentPost.id === 'number' ? currentPost.id : null;
-
-    let dbPosts: Post[] = [];
-
-    try {
-      const rows = await sql`
-        SELECT
-          p.id,
-          p.slug,
-          p.title,
-          p.excerpt,
-          p.category,
-          p.image,
-          p.status,
-          p.author,
-          COALESCE(p.is_breaking, false) AS is_breaking,
-          COALESCE(p.post_type, 'blog') AS post_type,
-          p.created_at
-        FROM posts p
-        WHERE p.status = 'published'
-          AND p.slug <> ${currentSlug}
-          AND p.id <> ${currentId ?? -1}
-        ORDER BY
-          CASE
-            WHEN UPPER(TRIM(p.category)) = ${targetCategory} THEN 0
-            WHEN ${targetCategory} IN ('TECH', 'TECHNOLOGY') AND UPPER(TRIM(p.category)) IN ('TECH', 'TECHNOLOGY') THEN 0
-            WHEN ${targetCategory} IN ('WORLD', 'WORLD NEWS') AND UPPER(TRIM(p.category)) IN ('WORLD', 'WORLD NEWS') THEN 0
-            ELSE 1
-          END ASC,
-          p.created_at DESC
-        LIMIT ${limit}
-      `;
-
-      if (rows && rows.length > 0) {
-        dbPosts = (rows as unknown as DbPostRow[]).map(mapDbRowToPost);
-      }
-    } catch (err) {
-      console.warn('Neon DB getRelatedPosts query failed, falling back to local files:', err);
-    }
-
-    const dbSlugs = new Set(dbPosts.map((p) => p.slug));
-    dbSlugs.add(currentSlug);
-
-    const localPosts = (await readLocalMarkdownPosts(dbSlugs)).filter(
-      (p) => p.status === 'published' && p.slug !== currentSlug && (currentId === null || p.id !== currentId),
-    );
-
-    const combined = [...dbPosts, ...localPosts];
-
-    const sameCategory = combined
-      .filter((p) => categoriesMatch(p.category, targetCategory))
-      .toSorted((a, b) => b.timestamp - a.timestamp);
-
-    const otherCategories = combined
-      .filter((p) => !categoriesMatch(p.category, targetCategory))
-      .toSorted((a, b) => b.timestamp - a.timestamp);
-
-    return [...sameCategory, ...otherCategories].slice(0, limit);
+    return getCachedRelatedPosts(currentSlug, currentId, targetCategory, limit);
   },
 );
 

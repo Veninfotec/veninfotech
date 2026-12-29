@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { getAllPosts, createPost } from '@/lib/posts';
-import { revalidatePath } from 'next/cache';
+import { getAllPosts, getPostsWithStatus, createPost, invalidatePostsCache } from '@/lib/posts';
 import { ADMIN_COOKIE_NAME, verifySessionToken } from '@/lib/auth';
 import {
   validateApiOrigin,
@@ -28,6 +27,18 @@ export async function GET(request: NextRequest) {
           { status: 401, headers: getCorsHeaders(request) },
         );
       }
+
+      const result = await getPostsWithStatus(filter, { includeContent: true });
+      return NextResponse.json(
+        {
+          success: true,
+          posts: result.posts,
+          dbError: result.dbError,
+          dbQuotaExceeded: result.dbQuotaExceeded,
+          fromFallback: result.fromFallback,
+        },
+        { headers: getCorsHeaders(request) },
+      );
     }
 
     const posts = await getAllPosts(filter);
@@ -91,10 +102,8 @@ export async function POST(request: NextRequest) {
       post_type,
     });
 
-    // Revalidate public feeds so updates appear instantly without redeployment
-    revalidatePath('/');
-    revalidatePath('/news');
-    revalidatePath(`/posts/${post.slug}`);
+    // Invalidate cached feeds and tags so updates appear instantly without redeployment
+    invalidatePostsCache({ slug: post.slug, category: post.category });
 
     return NextResponse.json(
       { success: true, post },

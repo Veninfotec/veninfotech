@@ -13,8 +13,16 @@ interface HomePageProps {
   searchParams?: Promise<{ category?: string; search?: string }>;
 }
 
-function estimateReadMinutes(content?: string, excerpt?: string): number {
-  const text = `${content || ''} ${excerpt || ''}`.trim();
+function estimateReadMinutes(content?: string, excerpt?: string, contentLength?: number): number {
+  if (content && content.trim()) {
+    const wordCount = `${content} ${excerpt || ''}`.trim().split(/\s+/).length;
+    return Math.max(2, Math.min(15, Math.ceil(wordCount / 180)));
+  }
+  if (typeof contentLength === 'number' && contentLength > 0) {
+    const approxWords = contentLength / 5.5;
+    return Math.max(2, Math.min(15, Math.ceil(approxWords / 180)));
+  }
+  const text = (excerpt || '').trim();
   if (!text) return 3;
   const wordCount = text.split(/\s+/).length;
   return Math.max(2, Math.min(15, Math.ceil(wordCount / 180)));
@@ -72,7 +80,7 @@ export default async function HomePage(props: HomePageProps) {
     timestamp: p.timestamp,
     author: p.author || 'Editorial Team',
     views: Number(p.views || 0),
-    readTimeMinutes: estimateReadMinutes(p.content, p.excerpt),
+    readTimeMinutes: estimateReadMinutes(p.content, p.excerpt, p.contentLength),
     post_type: p.post_type,
     is_breaking: p.is_breaking,
   }));

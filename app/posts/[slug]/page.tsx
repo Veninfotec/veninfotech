@@ -1,12 +1,12 @@
 import type { Metadata } from 'next';
 import { getPostBySlug, getRelatedPosts } from '@/lib/posts';
-import { sql } from '@/lib/db';
 import Link from 'next/link';
 import Image from 'next/image';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import ShareButton from '@/components/ShareButton';
 import RelatedPosts from '@/components/blog/RelatedPosts';
+import ViewCounter from '@/components/ViewCounter';
 import { cookies } from 'next/headers';
 import { ADMIN_COOKIE_NAME, verifySessionToken } from '@/lib/auth';
 
@@ -97,17 +97,23 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
 export default async function PostPage({ params }: PageProps) {
   const { slug } = await params;
 
-  // 1. Fetch post from database (with fallback to markdown)
-  const post = await getPostBySlug(slug);
-
-  // 2. Check if viewer is an authenticated administrator
+  // 1. Fetch cached published post first (avoids uncached DB calls and cookies() for public readers & bots)
+  let post = await getPostBySlug(slug);
   let isAdmin = false;
-  try {
-    const cookieStore = await cookies();
-    const token = cookieStore.get(ADMIN_COOKIE_NAME)?.value;
-    isAdmin = await verifySessionToken(token);
-  } catch {
-    isAdmin = false;
+
+  // 2. Only check admin session + uncached DB lookup if not found among published posts (e.g. draft preview)
+  if (!post) {
+    try {
+      const cookieStore = await cookies();
+      const token = cookieStore.get(ADMIN_COOKIE_NAME)?.value;
+      isAdmin = await verifySessionToken(token);
+    } catch {
+      isAdmin = false;
+    }
+
+    if (isAdmin) {
+      post = await getPostBySlug(slug, { includeUnpublished: true });
+    }
   }
 
   // 3. If post does not exist OR is unpublished and viewer is NOT an admin, show 404
@@ -133,32 +139,11 @@ export default async function PostPage({ params }: PageProps) {
     );
   }
 
-  // 4. Increment view count in Neon DB and fetch related articles in parallel
-  const viewUpdatePromise = (async () => {
-    let views = post.views || 0;
-    if (post.status === 'published') {
-      try {
-        const updated = await sql`
-          INSERT INTO post_views (slug, view_count) 
-          VALUES (${slug}, 1) 
-          ON CONFLICT (slug) 
-          DO UPDATE SET view_count = post_views.view_count + 1
-          RETURNING view_count;
-        `;
-        if (updated && updated.length > 0) {
-          views = Number(updated[0].view_count);
-        }
-      } catch (err) {
-        console.error('Failed to increment view count:', err);
-      }
-    }
-    return views;
-  })();
-
-  const [currentViews, relatedPosts] = await Promise.all([
-    viewUpdatePromise,
-    getRelatedPosts({ id: post.id, slug: post.slug, category: post.category }, 5),
-  ]);
+  // 4. Fetch cached related articles (view counting runs client-side to keep SSR read-only & bot-free)
+  const relatedPosts = await getRelatedPosts(
+    { id: post.id, slug: post.slug, category: post.category },
+    5,
+  );
 
   const contentToRender = post.content || post.excerpt || '';
 
@@ -195,7 +180,11 @@ export default async function PostPage({ params }: PageProps) {
             <span>•</span>
             <span>By {post.author || 'Editorial Team'}</span>
             <span>•</span>
-            <span className="font-mono text-zinc-500">{currentViews.toLocaleString('en-US')} views</span>
+            <ViewCounter
+              slug={post.slug}
+              initialViews={post.views || 0}
+              enabled={post.status === 'published'}
+            />
           </div>
 
           <h1 className="text-3xl sm:text-4xl md:text-5xl font-black tracking-tight text-zinc-900 leading-tight">

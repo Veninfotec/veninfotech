@@ -56,6 +56,7 @@ export default function BlogAdminPage() {
   const [uploadingImage, setUploadingImage] = useState(false);
   const [generatingAiImage, setGeneratingAiImage] = useState(false);
   const [notification, setNotification] = useState<{ type: 'success' | 'error'; message: string } | null>(null);
+  const [dbWarning, setDbWarning] = useState<{ message: string; isQuotaExceeded: boolean } | null>(null);
 
   // Form Fields
   const [title, setTitle] = useState('');
@@ -77,6 +78,16 @@ export default function BlogAdminPage() {
       const data = await res.json();
       if (data.success) {
         setPosts(data.posts || []);
+        if (data.fromFallback || data.dbError) {
+          setDbWarning({
+            message:
+              data.dbError ||
+              'Database is temporarily unavailable. Showing local starter files only.',
+            isQuotaExceeded: Boolean(data.dbQuotaExceeded),
+          });
+        } else {
+          setDbWarning(null);
+        }
       }
     } catch (err) {
       console.error('Failed to load posts:', err);
@@ -93,6 +104,16 @@ export default function BlogAdminPage() {
         const data = await res.json();
         if (!ignore && data.success) {
           setPosts(data.posts || []);
+          if (data.fromFallback || data.dbError) {
+            setDbWarning({
+              message:
+                data.dbError ||
+                'Database is temporarily unavailable. Showing local starter files only.',
+              isQuotaExceeded: Boolean(data.dbQuotaExceeded),
+            });
+          } else {
+            setDbWarning(null);
+          }
         }
       } catch (err) {
         console.error('Failed to fetch initial posts:', err);
@@ -427,6 +448,36 @@ export default function BlogAdminPage() {
 
       {/* Main Studio Body */}
       <main className="max-w-7xl mx-auto px-4 sm:px-6 py-8">
+        {dbWarning && (
+          <div
+            role="alert"
+            className={`mb-6 rounded-sm border px-4 py-3.5 text-xs leading-relaxed ${
+              dbWarning.isQuotaExceeded
+                ? 'border-amber-500/50 bg-amber-950/50 text-amber-100'
+                : 'border-red-500/50 bg-red-950/50 text-red-100'
+            }`}
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
+              <div>
+                <p className="font-bold uppercase tracking-wider text-amber-300">
+                  {dbWarning.isQuotaExceeded
+                    ? 'Database Quota Exceeded — Showing Local Fallback Files Only'
+                    : 'Database Unreachable — Showing Local Fallback Files Only'}
+                </p>
+                <p className="mt-1 opacity-90">{dbWarning.message}</p>
+              </div>
+              <a
+                href="https://console.neon.tech/"
+                target="_blank"
+                rel="noopener noreferrer"
+                className="shrink-0 rounded-sm border border-current/30 bg-black/30 px-3 py-1.5 text-[11px] font-bold uppercase tracking-wider hover:bg-black/50 transition-colors"
+              >
+                Open Neon Console ↗
+              </a>
+            </div>
+          </div>
+        )}
+
         {/* Metric Cards */}
         <div className="grid grid-cols-2 md:grid-cols-4 gap-4 mb-8">
           <div className="bg-[#141923] border border-neutral-800 p-4 rounded-sm">
